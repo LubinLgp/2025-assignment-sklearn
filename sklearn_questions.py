@@ -82,6 +82,21 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y)
+
+        # Check if y is continuous (reject continuous targets)
+        if y.dtype.kind == 'f':  # float type
+            n_unique = len(np.unique(y))
+            if n_unique > 30 or n_unique > len(y) * 0.5:
+                raise ValueError(
+                    "Unknown label type: 'continuous'. "
+                    "A classifier expects discrete labels, "
+                    "but a continuous target was passed."
+                )
+
+        self.X_train_ = X
+        self.y_train_ = y
+        self.classes_ = np.unique(y)
         return self
 
     def predict(self, X):
@@ -97,8 +112,48 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+
+        # Compute distances between test and training samples
+        distances = pairwise_distances(X, self.X_train_, metric='euclidean')
+
+        # Find k nearest neighbors for each test sample
+        n_neighbors = min(self.n_neighbors, len(self.X_train_))
+        nearest_indices = np.argsort(distances, axis=1)[:, :n_neighbors]
+
+        # Get labels of nearest neighbors
+        nearest_labels = self.y_train_[nearest_indices]
+
+        # Predict using majority vote (mode)
+        if n_neighbors == 1:
+            # For k=1, just return the label of the nearest neighbor
+            y_pred = nearest_labels.flatten()
+        else:
+            # For k>1, use majority vote
+            # For each sample, find the most common label among neighbors
+            y_pred = np.array([
+                self._majority_vote(nearest_labels[i])
+                for i in range(len(X))
+            ])
+
         return y_pred
+
+    def _majority_vote(self, labels):
+        """Find the most common label (mode).
+
+        Parameters
+        ----------
+        labels : ndarray
+            Array of labels.
+
+        Returns
+        -------
+        label : scalar
+            The most common label.
+        """
+        unique_vals, counts = np.unique(labels, return_counts=True)
+        return unique_vals[np.argmax(counts)]
 
     def score(self, X, y):
         """Calculate the score of the prediction.
@@ -115,7 +170,9 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        check_is_fitted(self)
+        y_pred = self.predict(X)
+        return np.mean(y_pred == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +212,47 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        # Convert to DataFrame if needed, preserving index
+        if isinstance(X, pd.Series):
+            X_df = X.to_frame()
+            original_index = X.index
+        elif isinstance(X, pd.DataFrame):
+            X_df = X.copy()
+            original_index = X.index
+        else:
+            X_df = pd.DataFrame(X)
+            original_index = X_df.index
+
+        # Extract datetime column or index
+        if self.time_col == 'index':
+            # Check if the index is a DatetimeIndex
+            if isinstance(original_index, pd.DatetimeIndex):
+                dates = original_index
+            else:
+                raise ValueError("Index must be datetime type")
+        else:
+            if self.time_col not in X_df.columns:
+                raise ValueError(
+                    f"Column '{self.time_col}' not found in X"
+                )
+            # Column must already be datetime type
+            if not pd.api.types.is_datetime64_any_dtype(X_df[self.time_col]):
+                raise ValueError(
+                    f"Column '{self.time_col}' must be of datetime type"
+                )
+            dates = X_df[self.time_col]
+
+        # Get unique year-month pairs
+        # Convert to DatetimeIndex if it's a Series, then to period
+        if isinstance(dates, pd.Series):
+            year_month = pd.DatetimeIndex(dates).to_period('M').unique()
+        else:
+            year_month = dates.to_period('M').unique()
+        year_month = sorted(year_month)
+
+        # Count consecutive month pairs
+        n_splits = len(year_month) - 1
+        return max(0, n_splits)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +274,69 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        # Convert to DataFrame if needed, preserving index
+        if isinstance(X, pd.Series):
+            X_df = X.to_frame()
+            original_index = X.index
+        elif isinstance(X, pd.DataFrame):
+            X_df = X.copy()
+            original_index = X.index
+        else:
+            X_df = pd.DataFrame(X)
+            original_index = X_df.index
 
-        n_samples = X.shape[0]
-        n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
-            yield (
-                idx_train, idx_test
-            )
+        # Extract datetime column or index and validate early
+        if self.time_col == 'index':
+            # Check if the index is a DatetimeIndex
+            if isinstance(original_index, pd.DatetimeIndex):
+                dates = original_index
+            else:
+                raise ValueError("Index must be datetime type")
+        else:
+            if self.time_col not in X_df.columns:
+                raise ValueError(
+                    f"Column '{self.time_col}' not found in X"
+                )
+            # Column must already be datetime type
+            if not pd.api.types.is_datetime64_any_dtype(X_df[self.time_col]):
+                raise ValueError(
+                    f"Column '{self.time_col}' must be of datetime type"
+                )
+            dates = X_df[self.time_col]
+
+        # Create a DataFrame with dates and original indices
+        df = pd.DataFrame({
+            'date': dates,
+            'original_idx': range(len(dates))
+        })
+
+        # Sort by date to handle shuffled data
+        df = df.sort_values('date').reset_index(drop=True)
+
+        # Get unique year-month pairs
+        # Convert dates to periods
+        if isinstance(df['date'].iloc[0], pd.Timestamp):
+            df['year_month'] = pd.DatetimeIndex(df['date']).to_period('M')
+        else:
+            df['year_month'] = df['date'].dt.to_period('M')
+        unique_months = df['year_month'].unique()
+        unique_months = sorted(unique_months)
+
+        # Generate splits: for each consecutive month pair
+        for i in range(len(unique_months) - 1):
+            train_month = unique_months[i]
+            test_month = unique_months[i + 1]
+
+            # Get indices for train and test months
+            train_mask = df['year_month'] == train_month
+            test_mask = df['year_month'] == test_month
+
+            # Get original indices (before sorting)
+            idx_train = df.loc[train_mask, 'original_idx'].values
+            idx_test = df.loc[test_mask, 'original_idx'].values
+
+            # Convert to numpy array of integers
+            idx_train = np.asarray(idx_train, dtype=int)
+            idx_test = np.asarray(idx_test, dtype=int)
+
+            yield idx_train, idx_test
